@@ -101,6 +101,7 @@ textarea{resize:vertical;min-height:54px}
   </section>
   <div id="errors"></div>
   <div class="alerts" id="alerts"></div>
+  <section class="card hidden" id="aiq"></section>
   <section class="grid" id="cards"></section>
   <section class="card" id="chartsBox"></section>
   <section class="card" id="changes"></section>
@@ -252,6 +253,7 @@ function filterArchive(rows, filter, query) {
 }
 function computeAlerts(c) {
   var out = [];
+  if (c.aiq) out.push({ kind: "warn", text: c.aiq + " Rückfrage(n): Jemand fragt, ob der Account eine KI ist. Bot 1 antwortet darauf nicht, Details weiter unten." });
   (c.errors || []).forEach(function (m) { out.push({ kind: "bad", text: "Daten nicht ladbar: " + m }); });
   [["Bot 1", c.runs1, c.wf1], ["Bot 2", c.runs2, c.wf2]].forEach(function (b) {
     var paused = (b[2] || []).filter(function (w) { return w.state !== "active"; });
@@ -267,6 +269,18 @@ function computeAlerts(c) {
   var fails = 0; Object.keys((c.s1 && c.s1.ai) || {}).forEach(function (k) { if (/^Ausfall /.test(k)) fails += c.s1.ai[k]; });
   if (fails >= 3) out.push({ kind: "warn", text: "KI heute " + fails + "-mal ausgefallen (Kontingent leer oder Anbieter überlastet?)" });
   return out;
+}
+var DISMISS_LS = "dji-kontrollzentrum-erledigt";
+function dismissedList() { try { return JSON.parse(localStorage.getItem(DISMISS_LS) || "[]"); } catch (e) { return []; } }
+function dismissKey(key) { var l = dismissedList(); if (l.indexOf(key) < 0) l.push(key); try { localStorage.setItem(DISMISS_LS, JSON.stringify(l.slice(-300))); } catch (e) {} }
+function normText(t) { return String(t || "").replace(/\s+/g, " ").trim().slice(0, 60); }
+function collectAiQuestions(state1, log2, dismissed, nowMs) {
+  var out = [], seen = {};
+  function add(o) { var k = (o.author || "") + "|" + normText(o.text); if (seen[k]) return; seen[k] = 1; o.key = k; out.push(o); }
+  ((state1 && state1.alerts) || []).forEach(function (a) { add({ t: a.t, answered: false, via: a.via || "", author: a.author || "", text: a.text || "", tid: a.tid || "", url: a.url || "" }); });
+  (log2 || []).forEach(function (e) { if (e.kind === "ai-question") add({ t: e.t, answered: null, via: "", author: e.author || "", text: e.text || "", tid: e.tid || "", url: "" }); });
+  return out.filter(function (o) { var age = nowMs - parseBotTime(o.t).getTime(); return dismissed.indexOf(o.key) < 0 && age < 14 * 86400000; })
+    .sort(function (a, b) { return a.t < b.t ? 1 : -1; });
 }
 function mergePeople(personen, p2) {
   var out = { updated: new Date().toISOString(), people: Object.assign({}, (personen && personen.people) || {}) };
@@ -371,12 +385,32 @@ function renderAll() {
   var today = utcDay();
   D.s1 = D.state1 ? bot1Stats(D.state1, today) : null;
   D.s2 = bot2Stats(D.log2 || [], today);
-  var alerts = computeAlerts({ errors: D.errors, runs1: D.runs1, runs2: D.runs2, wf1: D.wf1, wf2: D.wf2, s1: D.s1, s2: D.s2 });
+  D.aiq = collectAiQuestions(D.state1, D.log2, dismissedList(), Date.now());
+  var alerts = computeAlerts({ errors: D.errors, runs1: D.runs1, runs2: D.runs2, wf1: D.wf1, wf2: D.wf2, s1: D.s1, s2: D.s2, aiq: D.aiq.length });
   var box = $("#alerts"); box.replaceChildren();
   alerts.forEach(function (a) { box.append(h("div", { class: "alert " + a.kind, text: a.text })); });
   var bad = alerts.filter(function (a) { return a.kind === "bad" || a.kind === "warn"; }).length;
   document.title = (bad ? "(" + bad + ") " : "") + "DJI-Bots · Kontrollzentrum";
-  renderCards(); renderCharts(); renderChanges(); renderArchive(); renderActivity(); renderPeople(); renderRuns();
+  renderAiq(); renderCards(); renderCharts(); renderChanges(); renderArchive(); renderActivity(); renderPeople(); renderRuns();
+}
+
+// ---------- Rückfragen: Ist der Account eine KI? ----------
+function renderAiq() {
+  var box = $("#aiq"), list = D.aiq || [];
+  box.replaceChildren(); box.classList.toggle("hidden", !list.length);
+  if (!list.length) return;
+  box.append(h("h2", null, "Rückfragen: Ist der Account eine KI? ", pill("warn", String(list.length))),
+    h("p", { class: "note", text: "Hier hat jemand gefragt oder vermutet, dass der Account eine KI oder ein Bot ist. Bot 1 antwortet darauf nicht. Du entscheidest, ob und wie du selbst antwortest. Mit „Erledigt“ blendest du den Eintrag auf diesem Gerät aus." }));
+  list.forEach(function (o) {
+    var link = /^\d+$/.test(String(o.tid)) ? forumLink(o.tid, "Im Forum öffnen")
+      : /^https:\/\/forum\.dji\.com\//.test(o.url) ? h("a", { href: o.url, target: "_blank", rel: "noopener", text: "Im Forum öffnen" }) : null;
+    box.append(h("div", { class: "item" },
+      h("div", { class: "top" }, pill(o.answered === false ? "ok" : "mute", o.answered === false ? "nicht beantwortet" : "von Bot 2 gesehen"), h("span", { text: localTime(o.t) }),
+        h("span", { text: (o.author ? "von " + o.author : "") + (o.via ? " · " + o.via : "") })),
+      h("div", { class: "txt", text: o.text }),
+      o.answered === null ? h("div", { class: "note", text: "Ob Bot 1 schon geantwortet hat, ist hier nicht sicher." }) : null,
+      h("div", { class: "top" }, link, h("button", { class: "small", text: "Erledigt", onclick: function () { dismissKey(o.key); renderAll(); } }))));
+  });
 }
 
 // ---------- Steuerung (Starten, Pausieren, Live-Schalter) ----------
